@@ -1,0 +1,157 @@
+Restoring custom AppDelegate.swift with Firebase + CAPAppDelegate...
+📄 Found custom AppDelegate.swift
+📝 Copying custom AppDelegate.swift (with CAPAppDelegate)...
+✅ Custom AppDelegate.swift copied
+✅ VERIFIED: FirebaseApp.configure() present
+✅ VERIFIED: MessagingDelegate present
+✅ VERIFIED: APNs token passed to Firebase via setAPNSToken (iOS 16+ compatible)
+
+📋 AppDelegate.swift content:
+import UIKit
+import Capacitor
+import FirebaseCore
+import FirebaseMessaging
+import UserNotifications
+
+@UIApplicationMain
+class AppDelegate: UIResponder, UIApplicationDelegate, MessagingDelegate, UNUserNotificationCenterDelegate {
+    var window: UIWindow?
+    
+    private let fcmTokenKey = "CapacitorStorage.fcm_token"
+    private let fcmTokenErrorKey = "CapacitorStorage.fcm_token_error"
+
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        FirebaseApp.configure()
+        print("🔥 Firebase configured")
+        
+        UNUserNotificationCenter.current().delegate = self
+        Messaging.messaging().delegate = self
+        print("🔔 Delegates set (UNUserNotificationCenter + Messaging)")
+        
+        let options: UNAuthorizationOptions = [.alert, .badge, .sound]
+        UNUserNotificationCenter.current().requestAuthorization(options: options) { granted, error in
+            print("🔔 Notification authorization: granted=\(granted), error=\(String(describing: error))")
+            if granted {
+                DispatchQueue.main.async {
+                    UIApplication.shared.registerForRemoteNotifications()
+                    print("🔔 Registered for remote notifications")
+                }
+            } else if let error = error {
+                self.storeError("AUTH_ERROR: \(error.localizedDescription)")
+            }
+        }
+        
+        application.registerForRemoteNotifications()
+        
+        return true
+    }
+    
+    private func fetchFCMToken() {
+        print("🔥 Fetching FCM token...")
+        Messaging.messaging().token { [weak self] token, error in
+            guard let self = self else { return }
+            
+            if let error = error {
+                print("❌ FCM token fetch error: \(error.localizedDescription)")
+                self.storeError("FCM_ERROR: \(error.localizedDescription)")
+                return
+            }
+            
+            guard let token = token else {
+                print("⚠️ FCM token is nil (APNs token may not be ready yet)")
+                return
+            }
+            
+            print("🔥 FCM token received: \(token.prefix(40))... (length: \(token.count))")
+            self.storeFCMToken(token)
+        }
+    }
+    
+    private func storeFCMToken(_ token: String) {
+        let defaults = UserDefaults.standard
+        defaults.set(token, forKey: fcmTokenKey)
+        defaults.removeObject(forKey: fcmTokenErrorKey)
+        defaults.synchronize()
+        print("✅ FCM token stored with key '\(fcmTokenKey)' (length: \(token.count))")
+        
+        NotificationCenter.default.post(
+            name: Notification.Name("FCMToken"),
+            object: nil,
+            userInfo: ["token": token]
+        )
+    }
+    
+    private func storeError(_ error: String) {
+        let defaults = UserDefaults.standard
+        defaults.set(error, forKey: fcmTokenErrorKey)
+        defaults.synchronize()
+        print("❌ Error stored: \(error)")
+    }
+    
+    func applicationWillEnterForeground(_ application: UIApplication) {
+        print("🔥 App entering foreground - refreshing FCM token")
+        fetchFCMToken()
+    }
+    
+    func applicationWillResignActive(_ application: UIApplication) {}
+    func applicationDidEnterBackground(_ application: UIApplication) {}
+    func applicationDidBecomeActive(_ application: UIApplication) {}
+    func applicationWillTerminate(_ application: UIApplication) {}
+    
+    func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+        return ApplicationDelegateProxy.shared.application(app, open: url, options: options)
+    }
+    
+    func application(_ application: UIApplication, continue userActivity: NSUserActivity, restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void) -> Bool {
+        return ApplicationDelegateProxy.shared.application(application, continue: userActivity, restorationHandler: restorationHandler)
+    }
+    
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        let tokenString = deviceToken.map { String(format: "%02.2hhx", $0) }.joined()
+        print("🔔 APNs token received: \(tokenString.prefix(20))... (length: \(tokenString.count))")
+        
+        // CRITICAL: Use setAPNSToken for iOS 16+ compatibility (not the deprecated apnsToken property)
+        Messaging.messaging().setAPNSToken(deviceToken, type: .unknown)
+        print("🔔 APNs token passed to Firebase via setAPNSToken")
+        
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            self.fetchFCMToken()
+        }
+        
+        NotificationCenter.default.post(name: .capacitorDidRegisterForRemoteNotifications, object: deviceToken)
+    }
+    
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        print("❌ Failed to register for remote notifications: \(error.localizedDescription)")
+        storeError("APNS_REG_ERROR: \(error.localizedDescription)")
+        NotificationCenter.default.post(name: .capacitorDidFailToRegisterForRemoteNotifications, object: error)
+    }
+    
+    func messaging(_ messaging: Messaging, didReceiveRegistrationToken fcmToken: String?) {
+        guard let token = fcmToken else {
+            print("⚠️ MessagingDelegate received nil token")
+            return
+        }
+        print("🔥 MessagingDelegate callback - FCM token: \(token.prefix(40))... (length: \(token.count))")
+        storeFCMToken(token)
+    }
+    
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        let userInfo = notification.request.content.userInfo
+        print("📬 Notification received in foreground: \(userInfo)")
+        
+        if #available(iOS 14.0, *) {
+            completionHandler([.banner, .sound, .badge])
+        } else {
+            completionHandler([.alert, .sound, .badge])
+        }
+    }
+    
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+        let userInfo = response.notification.request.content.userInfo
+        print("👆 Notification tapped: \(userInfo)")
+        completionHandler()
+    }
+}
+
+Restore ATS exceptions in Info.

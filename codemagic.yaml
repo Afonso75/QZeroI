@@ -1,0 +1,401 @@
+workflows:
+  ios-release:
+    name: iOS Release Build
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    
+    integrations:
+      app_store_connect: codemagic
+    
+    environment:
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: com.afonso.qzerocerto
+      
+      vars:
+        XCODE_WORKSPACE: "App.xcworkspace"
+        XCODE_SCHEME: "App"
+        APP_STORE_APP_ID: "6755795751"
+      
+      node: v20.10.0
+      xcode: latest
+      cocoapods: default
+    
+    triggering:
+      events:
+        - push
+        - tag
+      branch_patterns:
+        - pattern: main
+          include: true
+    
+    scripts:
+      - name: Install npm dependencies
+        script: npm install
+      
+      - name: Build web assets
+        script: npm run build
+      
+      - name: Sync Capacitor
+        script: npx cap sync ios
+      
+      - name: Restore custom AppDelegate.swift after cap sync
+        script: |
+          echo "🔧 Restoring custom AppDelegate.swift with Firebase + CAPAppDelegate..."
+          CUSTOM_DELEGATE="$CM_BUILD_DIR/ios-custom/AppDelegate.swift"
+          TARGET_DELEGATE="$CM_BUILD_DIR/ios/App/App/AppDelegate.swift"
+          
+          if [ -f "$CUSTOM_DELEGATE" ]; then
+            echo "📄 Found custom AppDelegate.swift"
+            
+            # ALWAYS copy to ensure we have the correct version with CAPAppDelegate
+            echo "📝 Copying custom AppDelegate.swift (with CAPAppDelegate)..."
+            cp "$CUSTOM_DELEGATE" "$TARGET_DELEGATE"
+            echo "✅ Custom AppDelegate.swift copied"
+            
+            # Verify Firebase configuration is present
+            if grep -q "FirebaseApp.configure()" "$TARGET_DELEGATE"; then
+              echo "✅ VERIFIED: FirebaseApp.configure() present"
+            else
+              echo "❌ CRITICAL: FirebaseApp.configure() missing!"
+              exit 1
+            fi
+            
+            # Verify MessagingDelegate is present
+            if grep -q "MessagingDelegate" "$TARGET_DELEGATE"; then
+              echo "✅ VERIFIED: MessagingDelegate present"
+            else
+              echo "❌ CRITICAL: MessagingDelegate missing!"
+              exit 1
+            fi
+            
+            # Verify APNs token is passed to Firebase (iOS 16+ compatible API)
+            if grep -q "setAPNSToken" "$TARGET_DELEGATE"; then
+              echo "✅ VERIFIED: APNs token passed to Firebase via setAPNSToken (iOS 16+ compatible)"
+            else
+              echo "❌ CRITICAL: setAPNSToken not found - APNs token not passed to Firebase!"
+              exit 1
+            fi
+            
+            # Verify correct APNs environment (.prod for release builds)
+            if grep -q "\.prod" "$TARGET_DELEGATE"; then
+              echo "✅ VERIFIED: Using .prod APNs environment for TestFlight/App Store"
+            else
+              echo "⚠️ WARNING: .prod not found - may use wrong APNs environment"
+            fi
+            
+            # Show content
+            echo ""
+            echo "📋 AppDelegate.swift content:"
+            cat "$TARGET_DELEGATE"
+          else
+            echo "❌ Custom AppDelegate.swift not found at: $CUSTOM_DELEGATE"
+            echo "📂 Contents of ios-custom:"
+            ls -la "$CM_BUILD_DIR/ios-custom/" 2>/dev/null || echo "Directory not found"
+            exit 1
+          fi
+      
+      - name: Restore ATS exceptions in Info.plist
+        script: |
+          PLIST_PATH="$CM_BUILD_DIR/ios/App/App/Info.plist"
+          echo "🔧 Restoring ATS exceptions after cap sync..."
+          
+          # Check current ATS settings
+          echo "Current ATS settings:"
+          /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity" "$PLIST_PATH" 2>/dev/null || echo "No ATS settings found"
+          
+          # Remove existing NSAppTransportSecurity and recreate with all domains
+          /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST_PATH" 2>/dev/null || true
+          
+          # Add NSAppTransportSecurity dict
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool false" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains dict" "$PLIST_PATH"
+          
+          # Add waitless-qzero.com exception
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:waitless-qzero.com dict" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:waitless-qzero.com:NSIncludesSubdomains bool true" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:waitless-qzero.com:NSExceptionAllowsInsecureHTTPLoads bool false" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:waitless-qzero.com:NSExceptionRequiresForwardSecrecy bool true" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:waitless-qzero.com:NSExceptionMinimumTLSVersion string TLSv1.2" "$PLIST_PATH"
+          
+          # Add replit.app exception
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:replit.app dict" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:replit.app:NSIncludesSubdomains bool true" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:replit.app:NSExceptionAllowsInsecureHTTPLoads bool false" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:replit.app:NSExceptionRequiresForwardSecrecy bool true" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:replit.app:NSExceptionMinimumTLSVersion string TLSv1.2" "$PLIST_PATH"
+          
+          # Add replit.dev exception
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:replit.dev dict" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:replit.dev:NSIncludesSubdomains bool true" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:replit.dev:NSExceptionAllowsInsecureHTTPLoads bool false" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:replit.dev:NSExceptionRequiresForwardSecrecy bool true" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:replit.dev:NSExceptionMinimumTLSVersion string TLSv1.2" "$PLIST_PATH"
+          
+          # Add googleapis.com exception (for Firebase)
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:googleapis.com dict" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:googleapis.com:NSIncludesSubdomains bool true" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:googleapis.com:NSExceptionAllowsInsecureHTTPLoads bool false" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:googleapis.com:NSExceptionRequiresForwardSecrecy bool true" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:googleapis.com:NSExceptionMinimumTLSVersion string TLSv1.2" "$PLIST_PATH"
+          
+          # Add firebaseio.com exception (for Firebase)
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:firebaseio.com dict" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:firebaseio.com:NSIncludesSubdomains bool true" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:firebaseio.com:NSExceptionAllowsInsecureHTTPLoads bool false" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:firebaseio.com:NSExceptionRequiresForwardSecrecy bool true" "$PLIST_PATH"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSExceptionDomains:firebaseio.com:NSExceptionMinimumTLSVersion string TLSv1.2" "$PLIST_PATH"
+          
+          echo ""
+          echo "✅ ATS exceptions restored. Final settings:"
+          /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity" "$PLIST_PATH"
+      
+      - name: Add Firebase config to Xcode project
+        script: |
+          echo "📂 Checking Firebase config..."
+          PLIST_PATH="$CM_BUILD_DIR/ios/App/App/GoogleService-Info.plist"
+          PBXPROJ_PATH="$CM_BUILD_DIR/ios/App/App.xcodeproj/project.pbxproj"
+          
+          if [ ! -f "$PLIST_PATH" ]; then
+            echo "❌ GoogleService-Info.plist not found!"
+            exit 1
+          fi
+          
+          echo "✅ GoogleService-Info.plist found"
+          plutil -lint "$PLIST_PATH"
+          cat "$PLIST_PATH"
+          
+          # Install xcodeproj gem to modify the Xcode project
+          echo "📦 Installing xcodeproj gem..."
+          gem install xcodeproj
+          
+          # Add plist to Xcode project using Ruby script
+          echo "📝 Adding GoogleService-Info.plist to Xcode project..."
+          ruby << 'RUBY_SCRIPT'
+          require 'xcodeproj'
+          
+          project_path = ENV['CM_BUILD_DIR'] + '/ios/App/App.xcodeproj'
+          plist_disk_path = ENV['CM_BUILD_DIR'] + '/ios/App/App/GoogleService-Info.plist'
+          
+          puts "Opening project: #{project_path}"
+          project = Xcodeproj::Project.open(project_path)
+          
+          # Find the App target
+          target = project.targets.find { |t| t.name == 'App' }
+          if target.nil?
+            puts "❌ Target 'App' not found"
+            exit 1
+          end
+          puts "✅ Found target: #{target.name}"
+          
+          # Find the App group - ensure it has correct source_tree and path
+          app_group = project.main_group.find_subpath('App', false)
+          if app_group.nil?
+            puts "❌ App group not found in main_group"
+            puts "Available groups: #{project.main_group.children.map(&:display_name)}"
+            exit 1
+          end
+          
+          # Ensure the group's source_tree is <group> and path is correct
+          puts "📂 App group source_tree: #{app_group.source_tree}, path: #{app_group.path}"
+          if app_group.source_tree != '<group>'
+            app_group.source_tree = '<group>'
+            puts "✅ Fixed App group source_tree to <group>"
+          end
+          if app_group.path != 'App'
+            app_group.path = 'App'
+            puts "✅ Fixed App group path to App"
+          end
+          
+          # Remove any existing GoogleService-Info.plist references (clean slate)
+          existing_refs = app_group.files.select { |f| f.path&.include?('GoogleService-Info.plist') }
+          existing_refs.each do |ref|
+            puts "🗑️ Removing existing reference: #{ref.path}"
+            ref.remove_from_project
+          end
+          
+          # Create new file reference with correct settings
+          file_ref = app_group.new_file('GoogleService-Info.plist')
+          file_ref.source_tree = '<group>'
+          file_ref.path = 'GoogleService-Info.plist'
+          puts "✅ Created file reference: path=#{file_ref.path}, source_tree=#{file_ref.source_tree}"
+          
+          # Add to Copy Bundle Resources build phase
+          resources_phase = target.resources_build_phase
+          
+          # Remove any existing build file for this reference
+          resources_phase.files.each do |build_file|
+            if build_file.file_ref&.path&.include?('GoogleService-Info.plist')
+              puts "🗑️ Removing existing build file"
+              build_file.remove_from_project
+            end
+          end
+          
+          # Add fresh build file
+          resources_phase.add_file_reference(file_ref)
+          puts "✅ Added to Copy Bundle Resources"
+          
+          project.save
+          puts "✅ Project saved"
+          
+          # Debug: List all resources in the build phase
+          puts "\n📦 Resources in Copy Bundle Resources:"
+          target.resources_build_phase.files.each do |f|
+            puts "  - #{f.file_ref&.path} (source_tree: #{f.file_ref&.source_tree})"
+          end
+          RUBY_SCRIPT
+          
+          echo ""
+          echo "🔍 Verifying GoogleService-Info.plist in project.pbxproj..."
+          if grep -q "GoogleService-Info.plist" "$PBXPROJ_PATH"; then
+            echo "✅ VERIFIED: GoogleService-Info.plist found in project.pbxproj"
+            grep "GoogleService-Info" "$PBXPROJ_PATH" | head -5
+          else
+            echo "❌ FAILED: GoogleService-Info.plist NOT in project.pbxproj"
+            exit 1
+          fi
+          
+          echo "✅ Firebase config successfully added to Xcode project"
+      
+      - name: Final verification before CocoaPods
+        script: |
+          echo "🔍 Verifying AppDelegate.swift content BEFORE build..."
+          TARGET_DELEGATE="$CM_BUILD_DIR/ios/App/App/AppDelegate.swift"
+          
+          echo "📄 AppDelegate.swift content:"
+          cat "$TARGET_DELEGATE"
+          
+          echo ""
+          echo "🔍 Checking for Firebase configuration:"
+          grep -q "FirebaseApp.configure()" "$TARGET_DELEGATE" && echo "✅ FirebaseApp.configure() found" || echo "❌ FirebaseApp.configure() missing"
+          grep -q "MessagingDelegate" "$TARGET_DELEGATE" && echo "✅ MessagingDelegate found" || echo "❌ MessagingDelegate missing"
+          grep -q "setAPNSToken" "$TARGET_DELEGATE" && echo "✅ setAPNSToken found (iOS 16+ compatible)" || echo "❌ setAPNSToken missing"
+          
+          echo ""
+          echo "✅ AppDelegate.swift verification complete"
+      
+      - name: Clean Xcode derived data
+        script: |
+          echo "🧹 Cleaning Xcode derived data to ensure fresh build..."
+          rm -rf ~/Library/Developer/Xcode/DerivedData/*
+          echo "✅ Derived data cleaned"
+      
+      - name: Install CocoaPods
+        script: |
+          cd ios/App
+          pod repo update
+          pod install
+      
+      - name: Set up code signing
+        script: xcode-project use-profiles
+      
+      - name: Increment build number
+        script: |
+          cd $CM_BUILD_DIR/ios/App
+          LATEST=$(app-store-connect get-latest-testflight-build-number "$APP_STORE_APP_ID" || echo "0")
+          agvtool new-version -all $(($LATEST + 1))
+      
+      - name: Verify plist in Xcode build settings
+        script: |
+          cd $CM_BUILD_DIR/ios/App
+          echo "🔍 Checking Copy Bundle Resources phase..."
+          xcodebuild -workspace App.xcworkspace -scheme App -showBuildSettings 2>/dev/null | grep -i "google" || echo "No google refs in build settings"
+          
+          echo ""
+          echo "🔍 Listing all files in App/App directory:"
+          ls -la App/
+          
+          echo ""
+          echo "🔍 Verifying GoogleService-Info.plist content:"
+          cat App/GoogleService-Info.plist | head -20
+      
+      - name: Build IPA
+        script: |
+          cd $CM_BUILD_DIR/ios/App
+          xcode-project build-ipa \
+            --workspace "$XCODE_WORKSPACE" \
+            --scheme "$XCODE_SCHEME" \
+            --ipa-directory $CM_BUILD_DIR/build/ios/ipa
+      
+      - name: Verify plist in IPA bundle
+        script: |
+          echo "🔍 Extracting IPA to verify contents..."
+          IPA_FILE=$(find $CM_BUILD_DIR/build/ios/ipa -name "*.ipa" | head -1)
+          if [ -z "$IPA_FILE" ]; then
+            echo "⚠️ No IPA found yet, checking other locations..."
+            IPA_FILE=$(find . -name "*.ipa" 2>/dev/null | head -1)
+          fi
+          
+          if [ -n "$IPA_FILE" ]; then
+            echo "📦 Found IPA: $IPA_FILE"
+            TEMP_DIR=$(mktemp -d)
+            unzip -q "$IPA_FILE" -d "$TEMP_DIR"
+            
+            echo ""
+            echo "🔍 Searching for GoogleService-Info.plist in IPA..."
+            find "$TEMP_DIR" -name "GoogleService-Info.plist" -exec echo "✅ FOUND: {}" \; -exec cat {} \;
+            
+            if ! find "$TEMP_DIR" -name "GoogleService-Info.plist" | grep -q .; then
+              echo "❌ CRITICAL: GoogleService-Info.plist NOT found in IPA bundle!"
+              echo "📂 Contents of Payload/App.app:"
+              ls -la "$TEMP_DIR/Payload/"*.app/ | head -30
+            fi
+            
+            echo ""
+            echo "🔍 Verifying compiled binary..."
+            APP_BINARY=$(find "$TEMP_DIR" -path "*/Payload/*.app/App" -type f | head -1)
+            if [ -n "$APP_BINARY" ]; then
+              echo "📦 Found binary: $APP_BINARY"
+              echo "📊 Binary size: $(ls -lh "$APP_BINARY" | awk '{print $5}')"
+              
+              echo "🔍 Checking for Capacitor push notification support..."
+              if strings "$APP_BINARY" | grep -q "capacitorDidRegisterForRemoteNotifications\|CapacitorFCMPlugin"; then
+                echo "✅ Push notification support found in binary!"
+              else
+                echo "⚠️ Push notification markers not found in strings (may be normal)"
+              fi
+              
+              echo "🔍 Checking for Firebase strings..."
+              strings "$APP_BINARY" | grep -i "firebase\|fcm\|messaging" | head -10 || echo "No Firebase strings (FCM plugin handles this)"
+            else
+              echo "⚠️ Could not find App binary in IPA"
+            fi
+            
+            echo ""
+            echo "🔍 Verifying ATS exceptions in IPA Info.plist..."
+            APP_INFO_PLIST=$(find "$TEMP_DIR" -path "*/Payload/*.app/Info.plist" | head -1)
+            if [ -n "$APP_INFO_PLIST" ]; then
+              echo "📄 Found Info.plist: $APP_INFO_PLIST"
+              if /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity:NSExceptionDomains:waitless-qzero.com" "$APP_INFO_PLIST" 2>/dev/null; then
+                echo "✅ ATS exception for waitless-qzero.com is present in IPA!"
+              else
+                echo "❌ CRITICAL: ATS exception for waitless-qzero.com is MISSING from IPA!"
+                echo "Full ATS settings:"
+                /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity" "$APP_INFO_PLIST" 2>/dev/null || echo "No ATS settings found"
+              fi
+            fi
+            
+            rm -rf "$TEMP_DIR"
+          else
+            echo "⚠️ Could not find IPA file for verification"
+          fi
+    
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - ios/App/build/ios/ipa/*.ipa
+      - $CM_BUILD_DIR/build/ios/ipa/*.ipa
+      - "**/*.ipa"
+      - /tmp/xcodebuild_logs/*.log
+    
+    publishing:
+      email:
+        recipients:
+          - afonso@qzero.app
+        notify:
+          success: true
+          failure: true
+      
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: true

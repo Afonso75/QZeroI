@@ -1,0 +1,168 @@
+🔧 Restoring custom AppDelegate.swift with Firebase + CAPAppDelegate...
+📄 Found custom AppDelegate.swift
+📝 Copying custom AppDelegate.swift (with CAPAppDelegate)...
+✅ Custom AppDelegate.swift copied
+✅ VERIFIED: FirebaseApp.configure() present
+✅ VERIFIED: MessagingDelegate present
+✅ VERIFIED: APNs token passed to Firebase via setAPNSToken (iOS 16+ compatible)
+✅ VERIFIED: Using .prod APNs environment for TestFlight/App Store
+
+📋 AppDelegate.swift content:
+import UIKit
+import Capacitor
+import FirebaseCore
+import FirebaseMessaging
+import UserNotifications
+
+@UIApplicationMain
+class AppDelegate: UIResponder, UIApplicationDelegate, MessagingDelegate, UNUserNotificationCenterDelegate {
+    var window: UIWindow?
+    
+    private let fcmTokenKey = "CapacitorStorage.fcm_token"
+    private let fcmTokenErrorKey = "CapacitorStorage.fcm_token_error"
+
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        NSLog("🚀 QZero AppDelegate: didFinishLaunchingWithOptions START")
+        FirebaseApp.configure()
+        NSLog("🔥 QZero: Firebase configured successfully")
+        
+        UNUserNotificationCenter.current().delegate = self
+        Messaging.messaging().delegate = self
+        NSLog("🔔 QZero: Delegates set (UNUserNotificationCenter + Messaging)")
+        
+        // 3. Request authorization
+        let options: UNAuthorizationOptions = [.alert, .badge, .sound]
+        UNUserNotificationCenter.current().requestAuthorization(options: options) { granted, error in
+            NSLog("🔔 QZero: Notification authorization: granted=\(granted), error=\(String(describing: error))")
+            
+            DispatchQueue.main.async {
+                UIApplication.shared.registerForRemoteNotifications()
+                NSLog("🔔 QZero: Called registerForRemoteNotifications()")
+            }
+            
+            if let error = error {
+                self.storeError("AUTH_ERROR: \(error.localizedDescription)")
+            }
+        }
+        
+        application.registerForRemoteNotifications()
+        NSLog("🚀 QZero AppDelegate: didFinishLaunchingWithOptions END")
+        
+        return true
+    }
+    
+    private func fetchFCMToken() {
+        NSLog("🔥 QZero: Fetching FCM token...")
+        Messaging.messaging().token { [weak self] token, error in
+            guard let self = self else { return }
+            
+            if let error = error {
+                NSLog("❌ QZero: FCM token fetch error: \(error.localizedDescription)")
+                self.storeError("FCM_ERROR: \(error.localizedDescription)")
+                return
+            }
+            
+            guard let token = token else {
+                NSLog("⚠️ QZero: FCM token is nil (APNs token may not be ready yet)")
+                return
+            }
+            
+            NSLog("🔥 QZero: FCM token received: \(token.prefix(40))... (length: \(token.count))")
+            self.storeFCMToken(token)
+        }
+    }
+    
+    private func storeFCMToken(_ token: String) {
+        let defaults = UserDefaults.standard
+        defaults.set(token, forKey: fcmTokenKey)
+        defaults.removeObject(forKey: fcmTokenErrorKey)
+        defaults.synchronize()
+        NSLog("✅ QZero: FCM token stored (length: \(token.count))")
+        
+        NotificationCenter.default.post(
+            name: Notification.Name("FCMToken"),
+            object: nil,
+            userInfo: ["token": token]
+        )
+    }
+    
+    private func storeError(_ error: String) {
+        let defaults = UserDefaults.standard
+        defaults.set(error, forKey: fcmTokenErrorKey)
+        defaults.synchronize()
+        NSLog("❌ QZero: Error stored: \(error)")
+    }
+    
+    func applicationWillEnterForeground(_ application: UIApplication) {
+        NSLog("🔥 QZero: App entering foreground - refreshing FCM token")
+        fetchFCMToken()
+    }
+    
+    func applicationWillResignActive(_ application: UIApplication) {}
+    func applicationDidEnterBackground(_ application: UIApplication) {}
+    func applicationDidBecomeActive(_ application: UIApplication) {}
+    func applicationWillTerminate(_ application: UIApplication) {}
+    
+    func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+        return ApplicationDelegateProxy.shared.application(app, open: url, options: options)
+    }
+    
+    func application(_ application: UIApplication, continue userActivity: NSUserActivity, restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void) -> Bool {
+        return ApplicationDelegateProxy.shared.application(application, continue: userActivity, restorationHandler: restorationHandler)
+    }
+    
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        let tokenString = deviceToken.map { String(format: "%02.2hhx", $0) }.joined()
+        NSLog("🔔 QZero: APNs token received! Length: \(tokenString.count)")
+        
+        #if DEBUG
+        let apnsType: MessagingAPNSTokenType = .sandbox
+        NSLog("🔔 QZero: Using APNs SANDBOX environment (DEBUG build)")
+        #else
+        let apnsType: MessagingAPNSTokenType = .prod
+        NSLog("🔔 QZero: Using APNs PRODUCTION environment (RELEASE build)")
+        #endif
+        
+        Messaging.messaging().setAPNSToken(deviceToken, type: apnsType)
+        NSLog("🔔 QZero: APNs token passed to Firebase via setAPNSToken")
+        
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            self.fetchFCMToken()
+        }
+        
+        NotificationCenter.default.post(name: .capacitorDidRegisterForRemoteNotifications, object: deviceToken)
+        NSLog("🔔 QZero: Posted capacitorDidRegisterForRemoteNotifications")
+    }
+    
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        NSLog("❌ QZero: Failed to register for remote notifications: \(error.localizedDescription)")
+        storeError("APNS_REG_ERROR: \(error.localizedDescription)")
+        NotificationCenter.default.post(name: .capacitorDidFailToRegisterForRemoteNotifications, object: error)
+    }
+    
+    func messaging(_ messaging: Messaging, didReceiveRegistrationToken fcmToken: String?) {
+        guard let token = fcmToken else {
+            NSLog("⚠️ QZero: MessagingDelegate received nil token")
+            return
+        }
+        NSLog("🔥 QZero: MessagingDelegate callback - FCM token received! (length: \(token.count))")
+        storeFCMToken(token)
+    }
+    
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        let userInfo = notification.request.content.userInfo
+        NSLog("📬 QZero: Notification received in foreground: \(userInfo)")
+        
+        if #available(iOS 14.0, *) {
+            completionHandler([.banner, .sound, .badge])
+        } else {
+            completionHandler([.alert, .sound, .badge])
+        }
+    }
+    
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+        let userInfo = response.notification.request.content.userInfo
+        NSLog("👆 QZero: Notification tapped: \(userInfo)")
+        completionHandler()
+    }
+}
